@@ -69,48 +69,84 @@ In `deepdetect.servers` array, add the following item:
 The flag `isWritable` will allow you to create and delete services on this server
 from the `platform_ui` web interface.
 
-## Monitoring another GPU
+## Monitoring another GPU host
 
-In order to monitor a GPU, you'll need to modify the `platform_ui` config file
-to update the interface, and the `nginx` config to let the interface access it.
+The UI can display multiple collectors. Keep the existing local collector
+and add one same-origin URL per remote machine. This does not add a
+DeepDetect API server or change where workloads run.
 
-### config/nginx/nginx.conf
+### Remote host
 
-Set a new `upstream` in the `http` section:
+Use a private network and Docker Compose v2 with the NVIDIA runtime.
+Build the [metrics-capable collector](https://github.com/jolibrain/gpustat_server/pull/2)
+from its reviewed checkout with `docker build -t gpustat-server:metrics .`.
+For releases tag the image with the source commit and set `GPUSTAT_IMAGE`
+to that tag. Older images without the two CLI flags are incompatible.
 
+From `code/remote-gpu`, create a local `.env` using real private addresses
+in place of these documentation addresses.
+
+```dotenv
+GPU_BIND_IP=192.0.2.9
+GPU_PROXY_IP=192.0.2.1
+GPU_PORT=12345
 ```
-upstream gpu_stat_GPU_NAME {
-  least_conn;
-  server GPU_STATS_HOST:GPU_STATS_PORT max_fails=3 fail_timeout=30s;
+
+Run `docker compose config -q && docker compose up -d`. Bind only to
+the VPN interface. Restrict network access to the platform host. The
+collector also checks the direct peer IP, which must match the source
+after Docker NAT. Do not expose this unauthenticated HTTP service publicly.
+Metrics include device UUIDs and aggregate load, excluding process details.
+
+### Platform host
+
+Check `curl -fsS http://192.0.2.9:12345/` from the UI container. Expect
+a JSON object with a nonempty `gpus` array. A 403 indicates a source IP
+mismatch. Check the VPN route and collector logs.
+
+In `config/nginx/nginx.conf` add this exact location inside the UI server.
+The trailing slash maps the request to the collector root.
+
+```nginx
+location = /gpu/worker {
+  proxy_pass http://192.0.2.9:12345/;
+  proxy_pass_request_headers off;
+  proxy_hide_header Access-Control-Allow-Origin;
+  proxy_connect_timeout 1s;
+  proxy_read_timeout 3s;
+  add_header Cache-Control no-store;
 }
-
 ```
 
-Usually, `GPU_STATS_PORT` is `12345`
+On older UIs that retain stale readings, add `proxy_intercept_errors on;`
+and `error_page 500 502 503 504 = @gpu_unavailable;` inside that location,
+then define this fallback once in the same server.
 
-Set a new `location` in the `server` section:
-
-```
-location ~ /gpu/ENDPOINT {
-  proxy_pass http://gpu_stat_GPU_NAME/$url$is_args$args;
-  proxy_http_version 1.1;
-  proxy_set_header Upgrade $http_upgrade;
-  proxy_set_header Connection 'upgrade';
-  proxy_set_header Host $host;
-  proxy_cache_bypass $http_upgrade;
+```nginx
+location @gpu_unavailable {
+  default_type application/json;
+  add_header Cache-Control no-store;
+  return 200 '{"gpus":[]}';
 }
 ```
 
-### config/platform_ui/config.json
+Append this entry to `gpuInfo.servers` in `config/platform_ui/config.json`,
+keeping the existing refresh rate (milliseconds).
 
-In `gpuInfo.servers` array, add the following item:
+```json
+{"name": "Worker GPUs", "url": "/gpu/worker"}
+```
 
-```
-{
-  "name": "GPU_NAME",
-  "url": "/gpu/ENDPOINT"
-}
-```
+Use a unique label and route for each host. Only add
+`"aliases": ["server-name"]` when the corresponding DeepDetect server
+runs on those GPUs. The UI also matches server names directly.
+
+Back up both files and edit in place to preserve single-file bind mounts.
+Run `nginx -t` then `nginx -s reload` inside the UI container. Verify
+`/config.json` and `/gpu/worker` through the platform URL, refresh the
+browser, and compare the rows with `nvidia-smi`. To roll back, restore
+both files in place, test and reload Nginx, then run `docker compose down`
+only in the remote collector directory.
 
 ## Configuration of docker image type and versions
 
