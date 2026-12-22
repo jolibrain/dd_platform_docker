@@ -1,0 +1,16 @@
+services:
+  collector:
+    image: ${GPUSTAT_IMAGE:-gpustat-server:metrics}
+    runtime: nvidia
+    restart: unless-stopped
+    command:
+      - python3
+      - -m
+      - gpustat_server
+      - --host
+      - 0.0.0.0
+      - --metrics-only
+      - --allow-source
+      - "${GPU_PROXY_IP:?Set the platform host private IP}"
+    ports:
+      - "${GPU_BIND_IP:?Set the GPU host private IP}:${GPU_PORT:-12345}:12345"
